@@ -25,7 +25,7 @@
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0)
 
 /* 6.1: 没有 mnt_idmap，VFS 用 user_namespace 表示"不做映射" */
-#define nop_mnt_idmap init_user_ns
+/* init_user_ns is resolved at runtime by devtmpfs.c (RMX3700 lacks the export) */
 
 #endif /* < 6.3 */
 

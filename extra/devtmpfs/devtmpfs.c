@@ -60,7 +60,7 @@
 #include <linux/stat.h>
 /*
  * linux/mnt_idmapping.h 是 6.3 才引入的; 5.10 / 5.15 上没有这个头文件。
- * compat_61.h 已经为老内核把 &nop_mnt_idmap 映射成 &init_user_ns, 所以这里
+ * 5.10/5.15 上用 droid_lkm_devtmpfs_idmap（运行时解析 init_user_ns），所以这里
  * 直接跳过 include 即可, 不需要那个头里的任何声明。
  */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -108,6 +108,7 @@ struct droid_lkm_devtmpfs_ksym {
 };
 
 static struct droid_lkm_devtmpfs_ksym droid_lkm_devtmpfs_ks;
+static struct user_namespace *droid_lkm_devtmpfs_idmap;
 
 static struct task_struct *droid_lkm_devtmpfs_thread;
 static struct vfsmount *droid_lkm_devtmpfs_mnt;
@@ -330,7 +331,7 @@ static int droid_lkm_devtmpfs_parent(const char *name, struct dentry **parent_ou
 		}
 
 		if (d_really_is_negative(next)) {
-			err = droid_lkm_devtmpfs_ks.vfs_mkdir(&nop_mnt_idmap,
+			err = droid_lkm_devtmpfs_ks.vfs_mkdir(droid_lkm_devtmpfs_idmap,
 							      d_inode(parent), next,
 							      0755);
 			if (!err)
@@ -372,7 +373,7 @@ static int droid_lkm_devtmpfs_handle_create(const char *nodename, umode_t mode,
 		goto out_unlock;
 	}
 
-	err = droid_lkm_devtmpfs_ks.vfs_mknod(&nop_mnt_idmap, d_inode(parent), dentry,
+	err = droid_lkm_devtmpfs_ks.vfs_mknod(droid_lkm_devtmpfs_idmap, d_inode(parent), dentry,
 					      mode, dev->devt);
 	if (!err) {
 		struct iattr newattrs;
@@ -383,7 +384,7 @@ static int droid_lkm_devtmpfs_handle_create(const char *nodename, umode_t mode,
 		newattrs.ia_valid = ATTR_MODE | ATTR_UID | ATTR_GID;
 		/* notify_change wants the affected inode locked by its caller */
 		inode_lock(d_inode(dentry));
-		droid_lkm_devtmpfs_ks.notify_change(&nop_mnt_idmap, dentry, &newattrs,
+		droid_lkm_devtmpfs_ks.notify_change(droid_lkm_devtmpfs_idmap, dentry, &newattrs,
 						    NULL);
 		inode_unlock(d_inode(dentry));
 
@@ -415,7 +416,7 @@ static void droid_lkm_devtmpfs_prune(struct dentry *dir)
 
 		up = droid_lkm_devtmpfs_ks.dget_parent(dir);
 		inode_lock_nested(d_inode(up), I_MUTEX_PARENT);
-		err = droid_lkm_devtmpfs_ks.vfs_rmdir(&nop_mnt_idmap, d_inode(up), dir);
+		err = droid_lkm_devtmpfs_ks.vfs_rmdir(droid_lkm_devtmpfs_idmap, d_inode(up), dir);
 		inode_unlock(d_inode(up));
 
 		dput(dir);
@@ -486,11 +487,11 @@ static int droid_lkm_devtmpfs_handle_remove(const char *nodename, struct device 
 			newattrs.ia_mode = stat.mode & ~0777;
 			newattrs.ia_valid = ATTR_UID | ATTR_GID | ATTR_MODE;
 			inode_lock(d_inode(dentry));
-			droid_lkm_devtmpfs_ks.notify_change(&nop_mnt_idmap, dentry,
+			droid_lkm_devtmpfs_ks.notify_change(droid_lkm_devtmpfs_idmap, dentry,
 							    &newattrs, NULL);
 			inode_unlock(d_inode(dentry));
 
-			err = droid_lkm_devtmpfs_ks.vfs_unlink(&nop_mnt_idmap,
+			err = droid_lkm_devtmpfs_ks.vfs_unlink(droid_lkm_devtmpfs_idmap,
 							       d_inode(parent), dentry,
 							       NULL);
 			if (!err || err == -ENOENT) {
@@ -657,6 +658,19 @@ static int droid_lkm_devtmpfs_resolve(void)
 		}
 	}
 
+	/* init_user_ns is not exported by the RMX3700 5.10 vendor kernel;
+	 * resolve it by name through KallRecon instead of an ELF relocation.
+	 */
+	{
+		unsigned long idmap = droid_lkm_misc_sym("init_user_ns");
+		if (!idmap) {
+			droid_lkm_misc_warn("devtmpfs: init_user_ns not found\n");
+			droid_lkm_misc_report("devtmpfs", "unsupported", "init_user_ns");
+			return -ENOENT;
+		}
+		droid_lkm_devtmpfs_idmap = (struct user_namespace *)idmap;
+	}
+
 	/* devices_kset is a pointer, the lookup returns its address, no kset means no walk */
 	devices_kset = droid_lkm_misc_sym("devices_kset");
 	if (!devices_kset ||
@@ -681,7 +695,7 @@ MODULE_PARM_DESC(devtmpfs_hook, "enable thread + device_add hook to auto-create 
 
 static int droid_lkm_devtmpfs_probe_only;
 module_param_named(devtmpfs_probe, droid_lkm_devtmpfs_probe_only, int, 0444);
-MODULE_PARM_DESC(devtmpfs_probe, "1=mount+print+unmount; 2=mount+register filesystem only (no thread/hook)");
+MODULE_PARM_DESC(devtmpfs_probe, "1=mount+print+unmount; 2=mount+register filesystem only (no thread/hook); 3=register filesystem only");
 
 static inline bool droid_lkm_devtmpfs_ptr_ok(const void *p)
 {
@@ -703,6 +717,17 @@ int droid_lkm_misc_devtmpfs_init(void)
 	err = droid_lkm_devtmpfs_resolve();
 	if (err)
 		return err;
+
+	if (droid_lkm_devtmpfs_probe_only == 3) {
+		err = droid_lkm_devtmpfs_ks.register_filesystem(&droid_lkm_devtmpfs_type);
+		if (err) {
+			droid_lkm_misc_err("devtmpfs: PROBE3 register failed: %d\n", err);
+			return err;
+		}
+		droid_lkm_devtmpfs_registered = true;
+		droid_lkm_misc_info("devtmpfs: PROBE3 registered only (no internal mount)\n");
+		return 0;
+	}
 
 	droid_lkm_devtmpfs_internal_type.init_fs_context =
 		droid_lkm_devtmpfs_ks.shmem_init_fs_context;
